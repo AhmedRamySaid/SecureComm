@@ -14,7 +14,7 @@ from Crypto.Cipher import AES, PKCS1_OAEP
 from Crypto.Hash import SHA256
 from Crypto.PublicKey import RSA
 
-# Import teammates' modules (with fallback so server.py runs standalone)
+# Import teammates' modules (with fallback so server.py can still run standalone)
 try:
     from securecomm.crypto import block_cipher, hashing, public_key
 except ImportError:
@@ -116,7 +116,7 @@ class EncryptionWorker(threading.Thread):
             if isinstance(plaintext, str):
                 plaintext = plaintext.encode("utf-8")
 
-            # Compute SHA-256 digest for integrity verification
+            # 1. Compute SHA-256 digest (Member 1: hashing.compute_hash)
             try:
                 if hashing and hasattr(hashing, "compute_hash"):
                     digest = hashing.compute_hash(plaintext)
@@ -125,16 +125,18 @@ class EncryptionWorker(threading.Thread):
             except (NotImplementedError, TypeError):
                 digest = SHA256.new(plaintext).hexdigest()
 
-            # Encrypt with AES-EAX (fresh nonce per message)
+            # 2. Encrypt with AES-EAX & bind digest as AAD (Member 1: block_cipher.encrypt)
+            #    Returns (ciphertext, nonce, tag)
             try:
                 if block_cipher and hasattr(block_cipher, "encrypt"):
-                    nonce, ciphertext, tag = block_cipher.encrypt(
-                        plaintext, self.session_key
+                    ciphertext, nonce, tag = block_cipher.encrypt(
+                        plaintext, self.session_key, digest=digest
                     )
                 else:
                     raise NotImplementedError
             except (NotImplementedError, TypeError):
                 cipher = AES.new(self.session_key, AES.MODE_EAX)
+                cipher.update(digest.encode("ascii"))
                 ciphertext, tag = cipher.encrypt_and_digest(plaintext)
                 nonce = cipher.nonce
 
@@ -158,7 +160,7 @@ class ClientHandler(threading.Thread):
         self,
         client_sock: socket.socket,
         client_addr: tuple,
-        server_private_key: RSA.RsaKey,
+        server_private_key: bytes,
         server_public_pem: bytes,
         auth_manager: Any,
         active_clients: Dict[str, "ClientHandler"],
@@ -167,8 +169,8 @@ class ClientHandler(threading.Thread):
         super().__init__(daemon=True)
         self.sock = client_sock
         self.addr = client_addr
-        self.server_private_key = server_private_key
-        self.server_public_pem = server_public_pem
+        self.server_private_key = server_private_key  # PEM bytes
+        self.server_public_pem = server_public_pem    # PEM bytes
         self.auth_manager = auth_manager
         self.active_clients = active_clients
         self.clients_lock = clients_lock
@@ -216,19 +218,21 @@ class ClientHandler(threading.Thread):
         tag = base64.b64decode(packet["tag"])
         expected_hash = packet["sha256"]
 
-        # 1. Authenticated decryption (AES-EAX)
+        # 1. Authenticated decryption (Member 1: block_cipher.decrypt)
+        #    Signature: decrypt(ciphertext, key, nonce, tag, digest=None)
         try:
             if block_cipher and hasattr(block_cipher, "decrypt"):
                 plaintext = block_cipher.decrypt(
-                    nonce, ciphertext, tag, self.session_key
+                    ciphertext, self.session_key, nonce, tag, digest=expected_hash
                 )
             else:
                 raise NotImplementedError
         except (NotImplementedError, TypeError):
             cipher = AES.new(self.session_key, AES.MODE_EAX, nonce=nonce)
+            cipher.update(expected_hash.encode("ascii"))
             plaintext = cipher.decrypt_and_verify(ciphertext, tag)
 
-        # 2. SHA-256 integrity verification
+        # 2. SHA-256 integrity verification (Member 1: hashing.compute_hash)
         try:
             if hashing and hasattr(hashing, "compute_hash"):
                 actual_hash = hashing.compute_hash(plaintext)
@@ -251,7 +255,7 @@ class ClientHandler(threading.Thread):
 
     # --- Protocol Stages ---
     def perform_key_exchange(self) -> bool:
-        """Stage 1: Send RSA public key and receive RSA-encrypted AES session key."""
+        """Stage 1: Send RSA public key and receive RSA-OAEP(SHA-256) wrapped AES key."""
         self.send_packet(
             {
                 "type": "PUBLIC_KEY",
@@ -265,15 +269,18 @@ class ClientHandler(threading.Thread):
 
         encrypted_session_key = base64.b64decode(response["encrypted_key"])
 
+        # Member 4: public_key.unwrap_key(private_key, data) using OAEP + SHA-256
         try:
             if public_key and hasattr(public_key, "unwrap_key"):
                 self.session_key = public_key.unwrap_key(
-                    encrypted_session_key, self.server_private_key
+                    self.server_private_key, encrypted_session_key
                 )
             else:
                 raise NotImplementedError
         except (NotImplementedError, TypeError):
-            rsa_cipher = PKCS1_OAEP.new(self.server_private_key)
+            rsa_cipher = PKCS1_OAEP.new(
+                RSA.import_key(self.server_private_key), hashAlgo=SHA256
+            )
             self.session_key = rsa_cipher.decrypt(encrypted_session_key)
 
         if len(self.session_key) not in (16, 24, 32):
@@ -329,7 +336,7 @@ class ClientHandler(threading.Thread):
         return False
 
     def handle_service_requests(self) -> None:
-        """Stage 3: Receive and route direct or broadcast messages."""
+        """Stage 3: Receive and route direct/broadcast messages & PKI key requests."""
         while self.running:
             packet = self.recv_packet()
             if not packet:
@@ -356,6 +363,12 @@ class ClientHandler(threading.Thread):
                     {"status": "OK", "action": "USER_LIST", "users": users}
                 )
 
+            elif action == "REGISTER_KEY":
+                self._handle_register_key(request.get("public_key", ""))
+
+            elif action == "GET_KEY":
+                self._handle_get_key(request.get("username", "").strip())
+
             elif action == "ECHO":
                 self.send_encrypted(
                     {
@@ -373,6 +386,47 @@ class ClientHandler(threading.Thread):
                 self.send_encrypted(
                     {"status": "ERROR", "message": f"Unknown action: {action}"}
                 )
+
+    def _handle_register_key(self, pub_pem_str: str) -> None:
+        """Register the logged-in user's RSA public key via Member 4's key_management."""
+        if not (key_management and hasattr(key_management, "register_key")):
+            self.send_encrypted(
+                {"status": "ERROR", "message": "Key management module unavailable."}
+            )
+            return
+        ok = key_management.register_key(self.username, pub_pem_str.encode("utf-8"))
+        self.send_encrypted(
+            {
+                "status": "OK" if ok else "ERROR",
+                "message": "Public key registered."
+                if ok
+                else "Key registration failed (invalid username or already exists).",
+            }
+        )
+
+    def _handle_get_key(self, target_user: str) -> None:
+        """Return a user's public key signed by the server via Member 4's key_management."""
+        if not (key_management and hasattr(key_management, "get_key")):
+            self.send_encrypted(
+                {"status": "ERROR", "message": "Key management module unavailable."}
+            )
+            return
+        result = key_management.get_key(target_user, self.server_private_key)
+        if result is None:
+            self.send_encrypted(
+                {"status": "ERROR", "message": f"No public key found for '{target_user}'."}
+            )
+            return
+        pub_key_bytes, signature = result
+        self.send_encrypted(
+            {
+                "status": "OK",
+                "action": "KEY_RESPONSE",
+                "username": target_user,
+                "public_key": pub_key_bytes.decode("utf-8"),
+                "signature": base64.b64encode(signature).decode("utf-8"),
+            }
+        )
 
     def _send_direct_message(self, recipient: str, message: str) -> None:
         with self.clients_lock:
@@ -464,6 +518,7 @@ class SecureServer:
         host: str = "127.0.0.1",
         port: int = 8443,
         db_path: str = "users.json",
+        key_password: Optional[str] = None,
     ):
         self.host = host
         self.port = port
@@ -478,20 +533,37 @@ class SecureServer:
         else:
             self.auth_manager = _FallbackAuthManager(db_path=db_path)
 
-        # Load or generate server 2048-bit RSA keypair
+        # Load or generate server 2048-bit RSA keypair via Member 4's modules
+        self.private_key, self.public_pem = self._init_server_keys(
+            key_password or os.environ.get("SERVER_KEY_PASSWORD", "securecomm_server_key")
+        )
+
+    @staticmethod
+    def _init_server_keys(password: str) -> Tuple[bytes, bytes]:
+        # Prefer Member 4's key_management.py + public_key.py persistent storage
         try:
-            if key_management and hasattr(key_management, "load_or_generate_rsa_keys"):
-                self.private_key, self.public_pem = (
-                    key_management.load_or_generate_rsa_keys("server")
-                )
-            elif public_key and hasattr(public_key, "generate_keypair"):
-                self.private_key, self.public_pem = public_key.generate_keypair()
-            else:
-                raise NotImplementedError
+            if (
+                key_management
+                and public_key
+                and hasattr(key_management, "generate_server_keys")
+                and hasattr(public_key, "load_private_key")
+            ):
+                priv_path = key_management.KEYS_DIR / "server_private.pem"
+                pub_path = key_management.KEYS_DIR / "server_public.pem"
+                if not priv_path.exists():
+                    key_management.generate_server_keys(password)
+                private_pem = public_key.load_private_key(priv_path, password)
+                public_pem = pub_path.read_bytes()
+                return private_pem, public_pem
+
+            if public_key and hasattr(public_key, "generate_keypair"):
+                return public_key.generate_keypair()
         except (NotImplementedError, TypeError):
-            rsa_key = RSA.generate(2048)
-            self.private_key = rsa_key
-            self.public_pem = rsa_key.publickey().export_key()
+            pass
+
+        # Standalone fallback
+        rsa_key = RSA.generate(2048)
+        return rsa_key.export_key(), rsa_key.publickey().export_key()
 
     def start(self) -> None:
         self.server_sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)

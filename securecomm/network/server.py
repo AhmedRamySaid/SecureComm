@@ -1,0 +1,537 @@
+import base64
+import hashlib
+import hmac
+import json
+import os
+import queue
+import secrets
+import socket
+import struct
+import threading
+from typing import Any, Dict, Optional, Tuple
+
+from Crypto.Cipher import AES, PKCS1_OAEP
+from Crypto.Hash import SHA256
+from Crypto.PublicKey import RSA
+
+# Import teammates' modules with fallbacks so server.py can run standalone
+try:
+    from securecomm.crypto import block_cipher, hashing, public_key
+except ImportError:
+    block_cipher = None
+    hashing = None
+    public_key = None
+
+try:
+    from securecomm.security import key_management
+except ImportError:
+    key_management = None
+
+try:
+    from securecomm.security.auth import AuthManager
+except ImportError:
+    AuthManager = None
+
+
+# =====================================================================
+# 1. Built-in Auth Fallback (used if securecomm/security/auth.py is absent)
+# =====================================================================
+class _FallbackAuthManager:
+    """Handles user registration and login using salted SHA-256 password hashes."""
+
+    def __init__(self, db_path: str = "users.json"):
+        self.db_path = db_path
+        self.lock = threading.Lock()
+        self.users = self._load_users()
+
+    def _load_users(self) -> dict:
+        if not os.path.exists(self.db_path):
+            return {}
+        try:
+            with open(self.db_path, "r", encoding="utf-8") as f:
+                return json.load(f)
+        except (json.JSONDecodeError, OSError):
+            return {}
+
+    def _save_users(self) -> None:
+        with open(self.db_path, "w", encoding="utf-8") as f:
+            json.dump(self.users, f, indent=2)
+
+    @staticmethod
+    def _hash_password(password: str, salt: str) -> str:
+        return hashlib.sha256((salt + password).encode("utf-8")).hexdigest()
+
+    def register_user(self, username: str, password: str) -> Tuple[bool, str]:
+        username = username.strip()
+        if not username or not password:
+            return False, "Username and password cannot be empty."
+        if len(password) < 4:
+            return False, "Password must be at least 4 characters."
+
+        with self.lock:
+            if username in self.users:
+                return False, f"Username '{username}' is already registered."
+            salt = secrets.token_hex(16)
+            pwd_hash = self._hash_password(password, salt)
+            self.users[username] = {"salt": salt, "password_hash": pwd_hash}
+            self._save_users()
+
+        return True, f"User '{username}' registered successfully."
+
+    def login_user(self, username: str, password: str) -> Tuple[bool, str]:
+        username = username.strip()
+        with self.lock:
+            record = self.users.get(username)
+
+        if not record:
+            return False, "Invalid username or password."
+
+        expected_hash = record["password_hash"]
+        actual_hash = self._hash_password(password, record["salt"])
+
+        if hmac.compare_digest(expected_hash, actual_hash):
+            return True, f"Welcome back, {username}!"
+        return False, "Invalid username or password."
+
+
+# =====================================================================
+# 2. Queue-Based Encryption Worker (Aligned with Project Skeleton Code)
+# =====================================================================
+class EncryptionWorker(threading.Thread):
+    """Worker thread that encrypts outgoing payloads from a queue using AES-EAX."""
+
+    def __init__(
+        self,
+        session_key: bytes,
+        plaintext_queue: queue.Queue,
+        ciphertext_queue: queue.Queue,
+    ):
+        super().__init__(daemon=True)
+        self.session_key = session_key
+        self.plaintext_queue = plaintext_queue
+        self.ciphertext_queue = ciphertext_queue
+
+    def run(self) -> None:
+        while True:
+            plaintext = self.plaintext_queue.get()
+            if plaintext is None:  # Shutdown sentinel
+                break
+
+            if isinstance(plaintext, str):
+                plaintext = plaintext.encode("utf-8")
+
+            # Compute SHA-256 digest for integrity verification
+            digest = (
+                hashing.hash_data(plaintext)
+                if hashing and hasattr(hashing, "hash_data")
+                else SHA256.new(plaintext).hexdigest()
+            )
+
+            # Encrypt with AES-EAX (fresh nonce per message)
+            if block_cipher and hasattr(block_cipher, "encrypt_aes"):
+                nonce, ciphertext, tag = block_cipher.encrypt_aes(
+                    plaintext, self.session_key
+                )
+            else:
+                cipher = AES.new(self.session_key, AES.MODE_EAX)
+                ciphertext, tag = cipher.encrypt_and_digest(plaintext)
+                nonce = cipher.nonce
+
+            self.ciphertext_queue.put(
+                {
+                    "nonce": base64.b64encode(nonce).decode("utf-8"),
+                    "ciphertext": base64.b64encode(ciphertext).decode("utf-8"),
+                    "tag": base64.b64encode(tag).decode("utf-8"),
+                    "sha256": digest,
+                }
+            )
+
+
+# =====================================================================
+# 3. Per-Client Secure Session Handler
+# =====================================================================
+class ClientHandler(threading.Thread):
+    """Handles key exchange, register/login, and encrypted message routing for one client."""
+
+    def __init__(
+        self,
+        client_sock: socket.socket,
+        client_addr: tuple,
+        server_private_key: RSA.RsaKey,
+        server_public_pem: bytes,
+        auth_manager: Any,
+        active_clients: Dict[str, "ClientHandler"],
+        clients_lock: threading.Lock,
+    ):
+        super().__init__(daemon=True)
+        self.sock = client_sock
+        self.addr = client_addr
+        self.server_private_key = server_private_key
+        self.server_public_pem = server_public_pem
+        self.auth_manager = auth_manager
+        self.active_clients = active_clients
+        self.clients_lock = clients_lock
+
+        self.session_key: Optional[bytes] = None
+        self.username: Optional[str] = None
+        self.out_plain_q: queue.Queue = queue.Queue()
+        self.out_cipher_q: queue.Queue = queue.Queue()
+        self.enc_worker: Optional[EncryptionWorker] = None
+        self.send_lock = threading.Lock()
+        self.running = True
+
+    # --- Length-Prefixed Framing Helpers ---
+    def send_packet(self, payload: Dict[str, Any]) -> None:
+        raw = json.dumps(payload).encode("utf-8")
+        header = struct.pack(">I", len(raw))
+        self.sock.sendall(header + raw)
+
+    def recv_packet(self) -> Optional[Dict[str, Any]]:
+        header = self._recv_exact(4)
+        if not header:
+            return None
+        (length,) = struct.unpack(">I", header)
+        body = self._recv_exact(length)
+        if not body:
+            return None
+        return json.loads(body.decode("utf-8"))
+
+    def _recv_exact(self, num_bytes: int) -> Optional[bytes]:
+        buf = bytearray()
+        while len(buf) < num_bytes:
+            chunk = self.sock.recv(num_bytes - len(buf))
+            if not chunk:
+                return None
+            buf.extend(chunk)
+        return bytes(buf)
+
+    # --- Cryptographic Helpers ---
+    def decrypt_and_verify(self, packet: Dict[str, Any]) -> bytes:
+        if not self.session_key:
+            raise ValueError("Session key not established.")
+
+        nonce = base64.b64decode(packet["nonce"])
+        ciphertext = base64.b64decode(packet["ciphertext"])
+        tag = base64.b64decode(packet["tag"])
+        expected_hash = packet["sha256"]
+
+        if block_cipher and hasattr(block_cipher, "decrypt_aes"):
+            plaintext = block_cipher.decrypt_aes(
+                nonce, ciphertext, tag, self.session_key
+            )
+        else:
+            cipher = AES.new(self.session_key, AES.MODE_EAX, nonce=nonce)
+            plaintext = cipher.decrypt_and_verify(ciphertext, tag)
+
+        actual_hash = (
+            hashing.hash_data(plaintext)
+            if hashing and hasattr(hashing, "hash_data")
+            else SHA256.new(plaintext).hexdigest()
+        )
+        if actual_hash != expected_hash:
+            raise ValueError("Integrity check failed: SHA-256 mismatch!")
+
+        return plaintext
+
+    def send_encrypted(self, data: Dict[str, Any]) -> None:
+        with self.send_lock:
+            self.out_plain_q.put(json.dumps(data))
+            encrypted_envelope = self.out_cipher_q.get()
+            encrypted_envelope["type"] = "SECURE_DATA"
+            self.send_packet(encrypted_envelope)
+
+    # --- Protocol Stage 1: RSA Key Exchange ---
+    def perform_key_exchange(self) -> bool:
+        """Send server RSA public key and decrypt client's AES session key."""
+        self.send_packet(
+            {
+                "type": "PUBLIC_KEY",
+                "public_key": self.server_public_pem.decode("utf-8"),
+            }
+        )
+
+        response = self.recv_packet()
+        if not response or response.get("type") != "SESSION_KEY":
+            return False
+
+        encrypted_session_key = base64.b64decode(response["encrypted_key"])
+
+        if public_key and hasattr(public_key, "rsa_decrypt"):
+            self.session_key = public_key.rsa_decrypt(
+                encrypted_session_key, self.server_private_key
+            )
+        else:
+            rsa_cipher = PKCS1_OAEP.new(self.server_private_key)
+            self.session_key = rsa_cipher.decrypt(encrypted_session_key)
+
+        if len(self.session_key) not in (16, 24, 32):
+            raise ValueError("Invalid AES session key length.")
+
+        self.enc_worker = EncryptionWorker(
+            self.session_key, self.out_plain_q, self.out_cipher_q
+        )
+        self.enc_worker.start()
+        return True
+
+    # --- Protocol Stage 2: Register & Login ---
+    def perform_authentication(self) -> bool:
+        """Handle encrypted REGISTER and LOGIN requests before granting messaging access."""
+        while self.running:
+            packet = self.recv_packet()
+            if not packet:
+                return False
+            if packet.get("type") != "SECURE_DATA":
+                continue
+
+            plaintext = self.decrypt_and_verify(packet)
+            request = json.loads(plaintext.decode("utf-8"))
+            action = request.get("action", "").upper()
+            username = request.get("username", "").strip()
+            password = request.get("password", "")
+
+            if action == "REGISTER":
+                ok, msg = self.auth_manager.register_user(username, password)
+                self.send_encrypted(
+                    {"status": "OK" if ok else "ERROR", "message": msg}
+                )
+
+            elif action in ("LOGIN", "AUTH"):
+                ok, msg = self.auth_manager.login_user(username, password)
+                if not ok:
+                    self.send_encrypted({"status": "ERROR", "message": msg})
+                    continue
+
+                with self.clients_lock:
+                    if username in self.active_clients:
+                        self.send_encrypted(
+                            {
+                                "status": "ERROR",
+                                "message": f"User '{username}' is already logged in.",
+                            }
+                        )
+                        continue
+                    self.username = username
+                    self.active_clients[self.username] = self
+
+                self.send_encrypted({"status": "OK", "message": msg})
+                return True
+
+            else:
+                self.send_encrypted(
+                    {
+                        "status": "ERROR",
+                        "message": "Please REGISTER or LOGIN first.",
+                    }
+                )
+        return False
+
+    # --- Protocol Stage 3: Message Reception & Delivery ---
+    def handle_service_requests(self) -> None:
+        """Receive encrypted messages and route them to recipients or broadcast."""
+        while self.running:
+            packet = self.recv_packet()
+            if not packet:
+                break
+            if packet.get("type") != "SECURE_DATA":
+                continue
+
+            plaintext = self.decrypt_and_verify(packet)
+            request = json.loads(plaintext.decode("utf-8"))
+            action = request.get("action", "").upper()
+
+            if action == "SEND_MSG":
+                recipient = request.get("to", "").strip()
+                message = request.get("message", "")
+                self._send_direct_message(recipient, message)
+
+            elif action == "BROADCAST":
+                self._broadcast_message(request.get("message", ""))
+
+            elif action == "LIST_USERS":
+                with self.clients_lock:
+                    users = list(self.active_clients.keys())
+                self.send_encrypted(
+                    {"status": "OK", "action": "USER_LIST", "users": users}
+                )
+
+            elif action == "ECHO":
+                self.send_encrypted(
+                    {
+                        "status": "OK",
+                        "action": "ECHO_REPLY",
+                        "data": request.get("message", ""),
+                    }
+                )
+
+            elif action == "QUIT":
+                self.send_encrypted({"status": "OK", "message": "Goodbye"})
+                break
+
+            else:
+                self.send_encrypted(
+                    {"status": "ERROR", "message": f"Unknown action: {action}"}
+                )
+
+    def _send_direct_message(self, recipient: str, message: str) -> None:
+        with self.clients_lock:
+            target = self.active_clients.get(recipient)
+
+        if not target:
+            self.send_encrypted(
+                {"status": "ERROR", "message": f"User '{recipient}' is offline."}
+            )
+            return
+
+        try:
+            target.send_encrypted(
+                {
+                    "status": "OK",
+                    "action": "DIRECT_MESSAGE",
+                    "from": self.username,
+                    "message": message,
+                }
+            )
+            self.send_encrypted(
+                {"status": "OK", "message": f"Delivered to {recipient}"}
+            )
+        except OSError:
+            self.send_encrypted(
+                {"status": "ERROR", "message": f"Failed to deliver to {recipient}"}
+            )
+
+    def _broadcast_message(self, message: str) -> None:
+        with self.clients_lock:
+            recipients = [
+                client
+                for user, client in self.active_clients.items()
+                if user != self.username
+            ]
+
+        for client in recipients:
+            try:
+                client.send_encrypted(
+                    {
+                        "status": "OK",
+                        "action": "BROADCAST_MESSAGE",
+                        "from": self.username,
+                        "message": message,
+                    }
+                )
+            except OSError:
+                pass
+
+        self.send_encrypted(
+            {"status": "OK", "message": f"Broadcast sent to {len(recipients)} user(s)."}
+        )
+
+    def run(self) -> None:
+        print(f"[+] Connection from {self.addr}")
+        try:
+            if not self.perform_key_exchange():
+                print(f"[-] Key exchange failed for {self.addr}")
+                return
+
+            if not self.perform_authentication():
+                print(f"[-] Authentication failed for {self.addr}")
+                return
+
+            print(f"[*] {self.username} logged in from {self.addr}")
+            self.handle_service_requests()
+        except Exception as exc:
+            print(f"[!] Error with {self.addr}: {exc}")
+        finally:
+            self.cleanup()
+
+    def cleanup(self) -> None:
+        self.running = False
+        if self.enc_worker:
+            self.out_plain_q.put(None)
+        if self.username:
+            with self.clients_lock:
+                self.active_clients.pop(self.username, None)
+        try:
+            self.sock.close()
+        except OSError:
+            pass
+        print(f"[-] Disconnected: {self.username or self.addr}")
+
+
+# =====================================================================
+# 4. Main Secure Server Class
+# =====================================================================
+class SecureServer:
+    """Multi-threaded TCP server for the Secure Communication Suite."""
+
+    def __init__(
+        self,
+        host: str = "127.0.0.1",
+        port: int = 8443,
+        users_db_path: str = "users.json",
+    ):
+        self.host = host
+        self.port = port
+        self.server_sock: Optional[socket.socket] = None
+        self.active_clients: Dict[str, ClientHandler] = {}
+        self.clients_lock = threading.Lock()
+        self.running = False
+
+        # Initialize user authentication manager
+        if AuthManager is not None:
+            self.auth_manager = AuthManager(db_path=users_db_path)
+        else:
+            self.auth_manager = _FallbackAuthManager(db_path=users_db_path)
+
+        # Load or generate server RSA keypair
+        if key_management and hasattr(key_management, "load_or_generate_rsa_keys"):
+            self.private_key, self.public_pem = (
+                key_management.load_or_generate_rsa_keys("server")
+            )
+        else:
+            rsa_key = RSA.generate(2048)
+            self.private_key = rsa_key
+            self.public_pem = rsa_key.publickey().export_key()
+
+    def start(self) -> None:
+        self.server_sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        self.server_sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        self.server_sock.bind((self.host, self.port))
+        self.server_sock.listen(10)
+        self.running = True
+        print(f"[*] SecureComm Server listening on {self.host}:{self.port}")
+
+        try:
+            while self.running:
+                try:
+                    client_sock, client_addr = self.server_sock.accept()
+                except OSError:
+                    if not self.running:
+                        break
+                    raise
+
+                handler = ClientHandler(
+                    client_sock=client_sock,
+                    client_addr=client_addr,
+                    server_private_key=self.private_key,
+                    server_public_pem=self.public_pem,
+                    auth_manager=self.auth_manager,
+                    active_clients=self.active_clients,
+                    clients_lock=self.clients_lock,
+                )
+                handler.start()
+        except KeyboardInterrupt:
+            print("\n[*] Shutting down server...")
+        finally:
+            self.stop()
+
+    def stop(self) -> None:
+        self.running = False
+        if self.server_sock:
+            try:
+                self.server_sock.close()
+            except OSError:
+                pass
+
+
+if __name__ == "__main__":
+    server = SecureServer(host="127.0.0.1", port=8443)
+    server.start()

@@ -6,3 +6,4 @@ data/
 keys/
 *.pem
 .env
+public_keys.json

@@ -14,7 +14,7 @@ from Crypto.Cipher import AES, PKCS1_OAEP
 from Crypto.Hash import SHA256
 from Crypto.PublicKey import RSA
 
-# Import teammates' modules with fallbacks so server.py can run standalone
+# Import teammates' modules (with fallback so server.py runs standalone)
 try:
     from securecomm.crypto import block_cipher, hashing, public_key
 except ImportError:
@@ -23,28 +23,24 @@ except ImportError:
     public_key = None
 
 try:
-    from securecomm.security import key_management
+    from securecomm.security import auth, key_management
 except ImportError:
+    auth = None
     key_management = None
 
-try:
-    from securecomm.security.auth import AuthManager
-except ImportError:
-    AuthManager = None
-
 
 # =====================================================================
-# 1. Built-in Auth Fallback (used if securecomm/security/auth.py is absent)
+# 1. Fallback Authentication Manager (Used until auth.py is populated)
 # =====================================================================
 class _FallbackAuthManager:
-    """Handles user registration and login using salted SHA-256 password hashes."""
+    """Thread-safe user registration & login using salted SHA-256 hashes."""
 
     def __init__(self, db_path: str = "users.json"):
         self.db_path = db_path
-        self.lock = threading.Lock()
+        self._lock = threading.Lock()
         self.users = self._load_users()
 
-    def _load_users(self) -> dict:
+    def _load_users(self) -> Dict[str, Dict[str, str]]:
         if not os.path.exists(self.db_path):
             return {}
         try:
@@ -68,19 +64,19 @@ class _FallbackAuthManager:
         if len(password) < 4:
             return False, "Password must be at least 4 characters."
 
-        with self.lock:
+        with self._lock:
             if username in self.users:
                 return False, f"Username '{username}' is already registered."
+
             salt = secrets.token_hex(16)
             pwd_hash = self._hash_password(password, salt)
             self.users[username] = {"salt": salt, "password_hash": pwd_hash}
             self._save_users()
-
-        return True, f"User '{username}' registered successfully."
+            return True, f"User '{username}' registered successfully."
 
     def login_user(self, username: str, password: str) -> Tuple[bool, str]:
         username = username.strip()
-        with self.lock:
+        with self._lock:
             record = self.users.get(username)
 
         if not record:
@@ -121,18 +117,23 @@ class EncryptionWorker(threading.Thread):
                 plaintext = plaintext.encode("utf-8")
 
             # Compute SHA-256 digest for integrity verification
-            digest = (
-                hashing.hash_data(plaintext)
-                if hashing and hasattr(hashing, "hash_data")
-                else SHA256.new(plaintext).hexdigest()
-            )
+            try:
+                if hashing and hasattr(hashing, "compute_hash"):
+                    digest = hashing.compute_hash(plaintext)
+                else:
+                    raise NotImplementedError
+            except (NotImplementedError, TypeError):
+                digest = SHA256.new(plaintext).hexdigest()
 
             # Encrypt with AES-EAX (fresh nonce per message)
-            if block_cipher and hasattr(block_cipher, "encrypt_aes"):
-                nonce, ciphertext, tag = block_cipher.encrypt_aes(
-                    plaintext, self.session_key
-                )
-            else:
+            try:
+                if block_cipher and hasattr(block_cipher, "encrypt"):
+                    nonce, ciphertext, tag = block_cipher.encrypt(
+                        plaintext, self.session_key
+                    )
+                else:
+                    raise NotImplementedError
+            except (NotImplementedError, TypeError):
                 cipher = AES.new(self.session_key, AES.MODE_EAX)
                 ciphertext, tag = cipher.encrypt_and_digest(plaintext)
                 nonce = cipher.nonce
@@ -151,7 +152,7 @@ class EncryptionWorker(threading.Thread):
 # 3. Per-Client Secure Session Handler
 # =====================================================================
 class ClientHandler(threading.Thread):
-    """Handles key exchange, register/login, and encrypted message routing for one client."""
+    """Handles key exchange, authentication, and encrypted messaging for one client."""
 
     def __init__(
         self,
@@ -176,8 +177,8 @@ class ClientHandler(threading.Thread):
         self.username: Optional[str] = None
         self.out_plain_q: queue.Queue = queue.Queue()
         self.out_cipher_q: queue.Queue = queue.Queue()
-        self.enc_worker: Optional[EncryptionWorker] = None
         self.send_lock = threading.Lock()
+        self.enc_worker: Optional[EncryptionWorker] = None
         self.running = True
 
     # --- Length-Prefixed Framing Helpers ---
@@ -215,19 +216,27 @@ class ClientHandler(threading.Thread):
         tag = base64.b64decode(packet["tag"])
         expected_hash = packet["sha256"]
 
-        if block_cipher and hasattr(block_cipher, "decrypt_aes"):
-            plaintext = block_cipher.decrypt_aes(
-                nonce, ciphertext, tag, self.session_key
-            )
-        else:
+        # 1. Authenticated decryption (AES-EAX)
+        try:
+            if block_cipher and hasattr(block_cipher, "decrypt"):
+                plaintext = block_cipher.decrypt(
+                    nonce, ciphertext, tag, self.session_key
+                )
+            else:
+                raise NotImplementedError
+        except (NotImplementedError, TypeError):
             cipher = AES.new(self.session_key, AES.MODE_EAX, nonce=nonce)
             plaintext = cipher.decrypt_and_verify(ciphertext, tag)
 
-        actual_hash = (
-            hashing.hash_data(plaintext)
-            if hashing and hasattr(hashing, "hash_data")
-            else SHA256.new(plaintext).hexdigest()
-        )
+        # 2. SHA-256 integrity verification
+        try:
+            if hashing and hasattr(hashing, "compute_hash"):
+                actual_hash = hashing.compute_hash(plaintext)
+            else:
+                raise NotImplementedError
+        except (NotImplementedError, TypeError):
+            actual_hash = SHA256.new(plaintext).hexdigest()
+
         if actual_hash != expected_hash:
             raise ValueError("Integrity check failed: SHA-256 mismatch!")
 
@@ -240,9 +249,9 @@ class ClientHandler(threading.Thread):
             encrypted_envelope["type"] = "SECURE_DATA"
             self.send_packet(encrypted_envelope)
 
-    # --- Protocol Stage 1: RSA Key Exchange ---
+    # --- Protocol Stages ---
     def perform_key_exchange(self) -> bool:
-        """Send server RSA public key and decrypt client's AES session key."""
+        """Stage 1: Send RSA public key and receive RSA-encrypted AES session key."""
         self.send_packet(
             {
                 "type": "PUBLIC_KEY",
@@ -256,11 +265,14 @@ class ClientHandler(threading.Thread):
 
         encrypted_session_key = base64.b64decode(response["encrypted_key"])
 
-        if public_key and hasattr(public_key, "rsa_decrypt"):
-            self.session_key = public_key.rsa_decrypt(
-                encrypted_session_key, self.server_private_key
-            )
-        else:
+        try:
+            if public_key and hasattr(public_key, "unwrap_key"):
+                self.session_key = public_key.unwrap_key(
+                    encrypted_session_key, self.server_private_key
+                )
+            else:
+                raise NotImplementedError
+        except (NotImplementedError, TypeError):
             rsa_cipher = PKCS1_OAEP.new(self.server_private_key)
             self.session_key = rsa_cipher.decrypt(encrypted_session_key)
 
@@ -273,9 +285,8 @@ class ClientHandler(threading.Thread):
         self.enc_worker.start()
         return True
 
-    # --- Protocol Stage 2: Register & Login ---
     def perform_authentication(self) -> bool:
-        """Handle encrypted REGISTER and LOGIN requests before granting messaging access."""
+        """Stage 2: Loop until client registers/logs in successfully or disconnects."""
         while self.running:
             packet = self.recv_packet()
             if not packet:
@@ -291,9 +302,7 @@ class ClientHandler(threading.Thread):
 
             if action == "REGISTER":
                 ok, msg = self.auth_manager.register_user(username, password)
-                self.send_encrypted(
-                    {"status": "OK" if ok else "ERROR", "message": msg}
-                )
+                self.send_encrypted({"status": "OK" if ok else "ERROR", "message": msg})
 
             elif action in ("LOGIN", "AUTH"):
                 ok, msg = self.auth_manager.login_user(username, password)
@@ -304,10 +313,7 @@ class ClientHandler(threading.Thread):
                 with self.clients_lock:
                     if username in self.active_clients:
                         self.send_encrypted(
-                            {
-                                "status": "ERROR",
-                                "message": f"User '{username}' is already logged in.",
-                            }
+                            {"status": "ERROR", "message": "User already logged in."}
                         )
                         continue
                     self.username = username
@@ -318,16 +324,12 @@ class ClientHandler(threading.Thread):
 
             else:
                 self.send_encrypted(
-                    {
-                        "status": "ERROR",
-                        "message": "Please REGISTER or LOGIN first.",
-                    }
+                    {"status": "ERROR", "message": "Please REGISTER or LOGIN first."}
                 )
         return False
 
-    # --- Protocol Stage 3: Message Reception & Delivery ---
     def handle_service_requests(self) -> None:
-        """Receive encrypted messages and route them to recipients or broadcast."""
+        """Stage 3: Receive and route direct or broadcast messages."""
         while self.running:
             packet = self.recv_packet()
             if not packet:
@@ -406,23 +408,18 @@ class ClientHandler(threading.Thread):
                 for user, client in self.active_clients.items()
                 if user != self.username
             ]
-
         for client in recipients:
             try:
                 client.send_encrypted(
                     {
                         "status": "OK",
-                        "action": "BROADCAST_MESSAGE",
+                        "action": "MESSAGE",
                         "from": self.username,
                         "message": message,
                     }
                 )
             except OSError:
                 pass
-
-        self.send_encrypted(
-            {"status": "OK", "message": f"Broadcast sent to {len(recipients)} user(s)."}
-        )
 
     def run(self) -> None:
         print(f"[+] Connection from {self.addr}")
@@ -435,7 +432,7 @@ class ClientHandler(threading.Thread):
                 print(f"[-] Authentication failed for {self.addr}")
                 return
 
-            print(f"[*] {self.username} logged in from {self.addr}")
+            print(f"[*] {self.username} authenticated from {self.addr}")
             self.handle_service_requests()
         except Exception as exc:
             print(f"[!] Error with {self.addr}: {exc}")
@@ -466,7 +463,7 @@ class SecureServer:
         self,
         host: str = "127.0.0.1",
         port: int = 8443,
-        users_db_path: str = "users.json",
+        db_path: str = "users.json",
     ):
         self.host = host
         self.port = port
@@ -475,18 +472,23 @@ class SecureServer:
         self.clients_lock = threading.Lock()
         self.running = False
 
-        # Initialize user authentication manager
-        if AuthManager is not None:
-            self.auth_manager = AuthManager(db_path=users_db_path)
+        # Initialize AuthManager (prefer securecomm/security/auth.py if available)
+        if auth and hasattr(auth, "AuthManager"):
+            self.auth_manager = auth.AuthManager(db_path=db_path)
         else:
-            self.auth_manager = _FallbackAuthManager(db_path=users_db_path)
+            self.auth_manager = _FallbackAuthManager(db_path=db_path)
 
-        # Load or generate server RSA keypair
-        if key_management and hasattr(key_management, "load_or_generate_rsa_keys"):
-            self.private_key, self.public_pem = (
-                key_management.load_or_generate_rsa_keys("server")
-            )
-        else:
+        # Load or generate server 2048-bit RSA keypair
+        try:
+            if key_management and hasattr(key_management, "load_or_generate_rsa_keys"):
+                self.private_key, self.public_pem = (
+                    key_management.load_or_generate_rsa_keys("server")
+                )
+            elif public_key and hasattr(public_key, "generate_keypair"):
+                self.private_key, self.public_pem = public_key.generate_keypair()
+            else:
+                raise NotImplementedError
+        except (NotImplementedError, TypeError):
             rsa_key = RSA.generate(2048)
             self.private_key = rsa_key
             self.public_pem = rsa_key.publickey().export_key()

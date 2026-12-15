@@ -3,6 +3,7 @@ from pathlib import Path
 from Crypto.Cipher import PKCS1_OAEP
 from Crypto.Hash import SHA256
 from Crypto.PublicKey import RSA
+from Crypto.Random import get_random_bytes
 from Crypto.Signature import pss
 
 
@@ -35,6 +36,11 @@ def wrap_key(public_key, data):
 def unwrap_key(private_key, data):
     cipher = PKCS1_OAEP.new(RSA.import_key(private_key), hashAlgo=SHA256)
     return cipher.decrypt(data)
+
+
+def create_session_key(recipient_public_key):
+    session_key = get_random_bytes(32)
+    return session_key, wrap_key(recipient_public_key, session_key)
 
 
 def sign(private_key, data):

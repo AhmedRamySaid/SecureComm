@@ -47,6 +47,13 @@ def test_wrap_unwrap(sara):
     assert rsa.unwrap_key(sara[0], rsa.wrap_key(sara[1], session_key)) == session_key
 
 
+def test_create_session_key(sara):
+    session_key, wrapped = rsa.create_session_key(sara[1])
+    assert len(session_key) == 32
+    assert rsa.unwrap_key(sara[0], wrapped) == session_key
+    assert rsa.create_session_key(sara[1])[0] != session_key
+
+
 def test_private_key_storage(tmp_path, sara):
     path = tmp_path / "sara.pem"
     rsa.save_private_key(sara[0], path, "correct-password")

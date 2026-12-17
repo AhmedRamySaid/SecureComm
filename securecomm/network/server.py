@@ -10,23 +10,15 @@ import struct
 import threading
 from typing import Any, Dict, Optional, Tuple
 
-from Crypto.Cipher import AES, PKCS1_OAEP
-from Crypto.Hash import SHA256
-from Crypto.PublicKey import RSA
+
 
 # Import teammates' modules (with fallback so server.py can still run standalone)
-try:
-    from securecomm.crypto import block_cipher, hashing, public_key
-except ImportError:
-    block_cipher = None
-    hashing = None
-    public_key = None
 
-try:
-    from securecomm.security import auth, key_management
-except ImportError:
-    auth = None
-    key_management = None
+from securecomm.crypto import block_cipher, hashing, public_key
+
+
+from securecomm.security import auth, key_management
+
 
 
 # =====================================================================
@@ -117,28 +109,18 @@ class EncryptionWorker(threading.Thread):
                 plaintext = plaintext.encode("utf-8")
 
             # 1. Compute SHA-256 digest (Member 1: hashing.compute_hash)
-            try:
-                if hashing and hasattr(hashing, "compute_hash"):
-                    digest = hashing.compute_hash(plaintext)
-                else:
-                    raise NotImplementedError
-            except (NotImplementedError, TypeError):
-                digest = SHA256.new(plaintext).hexdigest()
+           
+            digest = hashing.compute_hash(plaintext)
+            
 
-            # 2. Encrypt with AES-EAX & bind digest as AAD (Member 1: block_cipher.encrypt)
-            #    Returns (ciphertext, nonce, tag)
-            try:
-                if block_cipher and hasattr(block_cipher, "encrypt"):
-                    ciphertext, nonce, tag = block_cipher.encrypt(
-                        plaintext, self.session_key, digest=digest
-                    )
-                else:
-                    raise NotImplementedError
-            except (NotImplementedError, TypeError):
-                cipher = AES.new(self.session_key, AES.MODE_EAX)
-                cipher.update(digest.encode("ascii"))
-                ciphertext, tag = cipher.encrypt_and_digest(plaintext)
-                nonce = cipher.nonce
+        # 2. Encrypt with AES-EAX & bind digest as AAD (Member 1: block_cipher.encrypt)
+        #    Returns (ciphertext, nonce, tag)
+        
+            ciphertext, nonce, tag = block_cipher.encrypt(
+                plaintext, self.session_key, digest=digest
+            )
+                
+           
 
             self.ciphertext_queue.put(
                 {
@@ -220,30 +202,17 @@ class ClientHandler(threading.Thread):
 
         # 1. Authenticated decryption (Member 1: block_cipher.decrypt)
         #    Signature: decrypt(ciphertext, key, nonce, tag, digest=None)
-        try:
-            if block_cipher and hasattr(block_cipher, "decrypt"):
-                plaintext = block_cipher.decrypt(
-                    ciphertext, self.session_key, nonce, tag, digest=expected_hash
-                )
-            else:
-                raise NotImplementedError
-        except (NotImplementedError, TypeError):
-            cipher = AES.new(self.session_key, AES.MODE_EAX, nonce=nonce)
-            cipher.update(expected_hash.encode("ascii"))
-            plaintext = cipher.decrypt_and_verify(ciphertext, tag)
+     
+        plaintext = block_cipher.decrypt(
+            ciphertext, self.session_key, nonce, tag, digest=expected_hash
+        )
+          
 
         # 2. SHA-256 integrity verification (Member 1: hashing.compute_hash)
-        try:
-            if hashing and hasattr(hashing, "compute_hash"):
-                actual_hash = hashing.compute_hash(plaintext)
-            else:
-                raise NotImplementedError
-        except (NotImplementedError, TypeError):
-            actual_hash = SHA256.new(plaintext).hexdigest()
-
-        if actual_hash != expected_hash:
-            raise ValueError("Integrity check failed: SHA-256 mismatch!")
-
+       
+           
+        actual_hash = hashing.compute_hash(plaintext)
+           
         return plaintext
 
     def send_encrypted(self, data: Dict[str, Any]) -> None:

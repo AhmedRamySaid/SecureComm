@@ -7,24 +7,18 @@ import struct
 import threading
 from typing import Any, Dict, Optional
 
-from Crypto.Cipher import AES, PKCS1_OAEP
-from Crypto.Hash import SHA256
-from Crypto.PublicKey import RSA
-from Crypto.Random import get_random_bytes
-from Crypto.Signature import pss
+
+
+from securecomm.crypto import rsa
 
 # Import teammates' modules (with fallback so client.py runs standalone too)
-try:
-    from securecomm.crypto import block_cipher, hashing, public_key
-except ImportError:
-    block_cipher = None
-    hashing = None
-    public_key = None
 
-try:
-    from securecomm.security import key_management
-except ImportError:
-    key_management = None
+from securecomm.crypto import block_cipher, hashing
+
+
+
+from securecomm.security import key_management
+
 
 
 class SecureClient:
@@ -92,28 +86,18 @@ class SecureClient:
         plaintext = json.dumps(data).encode("utf-8")
 
         # 1. Compute SHA-256 digest (Member 1: hashing.compute_hash)
-        try:
-            if hashing and hasattr(hashing, "compute_hash"):
-                digest = hashing.compute_hash(plaintext)
-            else:
-                raise NotImplementedError
-        except (NotImplementedError, TypeError):
-            digest = SHA256.new(plaintext).hexdigest()
+       
+        digest = hashing.compute_hash(plaintext)
+       
 
         # 2. Encrypt with AES-EAX & bind digest as AAD (Member 1: block_cipher.encrypt)
         #    Returns (ciphertext, nonce, tag)
-        try:
-            if block_cipher and hasattr(block_cipher, "encrypt"):
-                ciphertext, nonce, tag = block_cipher.encrypt(
-                    plaintext, self.session_key, digest=digest
-                )
-            else:
-                raise NotImplementedError
-        except (NotImplementedError, TypeError):
-            cipher = AES.new(self.session_key, AES.MODE_EAX)
-            cipher.update(digest.encode("ascii"))
-            ciphertext, tag = cipher.encrypt_and_digest(plaintext)
-            nonce = cipher.nonce
+       
+        ciphertext, nonce, tag = block_cipher.encrypt(
+            plaintext, self.session_key, digest=digest
+        )
+            
+       
 
         return {
             "type": "SECURE_DATA",
@@ -133,26 +117,17 @@ class SecureClient:
         expected_hash = packet["sha256"]
 
         # 1. Authenticated decryption (Member 1: block_cipher.decrypt)
-        try:
-            if block_cipher and hasattr(block_cipher, "decrypt"):
-                plaintext = block_cipher.decrypt(
-                    ciphertext, self.session_key, nonce, tag, digest=expected_hash
-                )
-            else:
-                raise NotImplementedError
-        except (NotImplementedError, TypeError):
-            cipher = AES.new(self.session_key, AES.MODE_EAX, nonce=nonce)
-            cipher.update(expected_hash.encode("ascii"))
-            plaintext = cipher.decrypt_and_verify(ciphertext, tag)
+       
+        plaintext = block_cipher.decrypt(
+            ciphertext, self.session_key, nonce, tag, digest=expected_hash
+        )
+          
+       
 
         # 2. SHA-256 integrity verification (Member 1: hashing.compute_hash)
-        try:
-            if hashing and hasattr(hashing, "compute_hash"):
-                actual_hash = hashing.compute_hash(plaintext)
-            else:
-                raise NotImplementedError
-        except (NotImplementedError, TypeError):
-            actual_hash = SHA256.new(plaintext).hexdigest()
+       
+        actual_hash = hashing.compute_hash(plaintext)
+           
 
         if actual_hash != expected_hash:
             raise ValueError("Integrity check failed: SHA-256 mismatch!")
@@ -185,27 +160,11 @@ class SecureClient:
         self.server_public_pem = pkt["public_key"].encode("utf-8")
 
         # Generate AES-256 session key and wrap with RSA-OAEP (SHA-256)
-        try:
-            if public_key and hasattr(public_key, "create_session_key"):
-                self.session_key, encrypted_key = public_key.create_session_key(
+        
+        self.session_key, encrypted_key = rsa.create_session_key(
                     self.server_public_pem
                 )
-            else:
-                raise NotImplementedError
-        except (NotImplementedError, TypeError):
-            try:
-                if block_cipher and hasattr(block_cipher, "generate_key"):
-                    self.session_key = block_cipher.generate_key(32)
-                else:
-                    raise NotImplementedError
-            except (NotImplementedError, TypeError):
-                self.session_key = get_random_bytes(32)
-
-            rsa_cipher = PKCS1_OAEP.new(
-                RSA.import_key(self.server_public_pem), hashAlgo=SHA256
-            )
-            encrypted_key = rsa_cipher.encrypt(self.session_key)
-
+            
         self.send_packet(
             {
                 "type": "SESSION_KEY",
@@ -289,21 +248,13 @@ class SecureClient:
         if not self.server_public_pem:
             return False
 
-        try:
-            if key_management and hasattr(key_management, "verify_key"):
-                return key_management.verify_key(
+        
+        return key_management.verify_key(
                     target, pub_bytes, sig_bytes, self.server_public_pem
                 )
-            raise NotImplementedError
-        except (NotImplementedError, TypeError):
-            signed_payload = target.encode("utf-8") + b"|" + pub_bytes
-            try:
-                pss.new(RSA.import_key(self.server_public_pem)).verify(
-                    SHA256.new(signed_payload), sig_bytes
-                )
-                return True
-            except (ValueError, TypeError):
-                return False
+            
+        
+               
 
     def _receive_loop(self) -> None:
         while self.running:
@@ -367,17 +318,13 @@ class SecureClient:
 
     def register_own_key(self) -> None:
         if not self.client_public_pem:
-            try:
-                if public_key and hasattr(public_key, "generate_keypair"):
-                    self.client_private_key, self.client_public_pem = (
-                        public_key.generate_keypair()
-                    )
-                else:
-                    raise NotImplementedError
-            except (NotImplementedError, TypeError):
-                rsa_key = RSA.generate(2048)
-                self.client_private_key = rsa_key.export_key()
-                self.client_public_pem = rsa_key.publickey().export_key()
+           
+               
+            self.client_private_key, self.client_public_pem = (
+                rsa.generate_keypair()
+            )
+                
+           
 
         self.send_encrypted(
             {

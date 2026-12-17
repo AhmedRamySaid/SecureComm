@@ -14,7 +14,7 @@ from typing import Any, Dict, Optional, Tuple
 
 # Import teammates' modules (with fallback so server.py can still run standalone)
 
-from securecomm.crypto import block_cipher, hashing, public_key
+from securecomm.crypto import rsa, block_cipher, hashing
 
 
 from securecomm.security import auth, key_management
@@ -239,18 +239,13 @@ class ClientHandler(threading.Thread):
         encrypted_session_key = base64.b64decode(response["encrypted_key"])
 
         # Member 4: public_key.unwrap_key(private_key, data) using OAEP + SHA-256
-        try:
-            if public_key and hasattr(public_key, "unwrap_key"):
-                self.session_key = public_key.unwrap_key(
-                    self.server_private_key, encrypted_session_key
-                )
-            else:
-                raise NotImplementedError
-        except (NotImplementedError, TypeError):
-            rsa_cipher = PKCS1_OAEP.new(
-                RSA.import_key(self.server_private_key), hashAlgo=SHA256
-            )
-            self.session_key = rsa_cipher.decrypt(encrypted_session_key)
+       
+         
+        self.session_key = rsa.unwrap_key(
+            self.server_private_key, encrypted_session_key
+        )
+          
+        
 
         if len(self.session_key) not in (16, 24, 32):
             raise ValueError("Invalid AES session key length.")
@@ -510,29 +505,17 @@ class SecureServer:
     @staticmethod
     def _init_server_keys(password: str) -> Tuple[bytes, bytes]:
         # Prefer Member 4's key_management.py + public_key.py persistent storage
-        try:
-            if (
-                key_management
-                and public_key
-                and hasattr(key_management, "generate_server_keys")
-                and hasattr(public_key, "load_private_key")
-            ):
-                priv_path = key_management.KEYS_DIR / "server_private.pem"
-                pub_path = key_management.KEYS_DIR / "server_public.pem"
-                if not priv_path.exists():
-                    key_management.generate_server_keys(password)
-                private_pem = public_key.load_private_key(priv_path, password)
-                public_pem = pub_path.read_bytes()
-                return private_pem, public_pem
+      
+        priv_path = key_management.KEYS_DIR / "server_private.pem"
+        pub_path = key_management.KEYS_DIR / "server_public.pem"
+        if not priv_path.exists():
+            key_management.generate_server_keys(password)
+        private_pem = rsa.load_private_key(priv_path, password)
+        public_pem = pub_path.read_bytes()
+        return private_pem, public_pem
 
-            if public_key and hasattr(public_key, "generate_keypair"):
-                return public_key.generate_keypair()
-        except (NotImplementedError, TypeError):
-            pass
-
-        # Standalone fallback
-        rsa_key = RSA.generate(2048)
-        return rsa_key.export_key(), rsa_key.publickey().export_key()
+          
+        
 
     def start(self) -> None:
         self.server_sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)

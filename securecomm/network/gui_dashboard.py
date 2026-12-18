@@ -22,19 +22,23 @@ from securecomm.network.server import SecureServer
 
 
 COLORS = {
-    "bg": "#0b1220",
-    "panel": "#121d30",
-    "panel2": "#18263d",
-    "input": "#0a1424",
-    "border": "#263750",
-    "text": "#e7eef9",
-    "muted": "#91a3bd",
-    "accent": "#48c7e8",
-    "accent_dark": "#12394a",
-    "green": "#42d392",
-    "red": "#ff6b78",
-    "amber": "#f3bd62",
-    "white": "#ffffff",
+    "bg": "#20232D",
+    "panel": "#292D38",
+    "panel2": "#343947",
+    "input": "#1B1E27",
+    "border": "#414656",
+
+    "text": "#F4F5FA",
+    "muted": "#A9ADBD",
+
+    "accent": "#9B8AFF",
+    "accent_dark": "#393254",
+
+    "green": "#55D6A5",
+    "red": "#FF7185",
+    "amber": "#FFC66D",
+
+    "white": "#FFFFFF",
 }
 
 

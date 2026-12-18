@@ -1,10 +1,10 @@
 import argparse
-import importlib
 import os
 from typing import Optional
 
 from securecomm.network.client import SecureClient
 from securecomm.network.server import SecureServer
+import securecomm.network.gui_dashboard as gui
 
 
 def run_server(
@@ -39,23 +39,14 @@ def run_client(host: str, port: int) -> None:
 
 
 def run_gui() -> None:
-    """Launch Member 1's local Tkinter GUI demo (renamed to gui_demo.py)."""
-    try:
-        import gui_demo
-    except ImportError:
-        print(
-            "[!] gui_demo.py not found. Rename Member 1's original main.py "
-            "to gui_demo.py if you want to run the local Tkinter demo."
-        )
-        return
-    gui_demo.main()
+    gui.main()
 
 
 def _prompt_mode() -> str:
     print("=== SecureComm Launcher ===")
     print("1. Start Server")
     print("2. Start Client (CLI)")
-    print("3. Launch GUI Demo (local)")
+    print("3. Launch GUI")
     choice = input("Select mode (1-3): ").strip()
     return {"1": "server", "2": "client", "3": "gui"}.get(choice, "")
 

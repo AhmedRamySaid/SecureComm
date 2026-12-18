@@ -1,312 +1,325 @@
 import argparse
 import base64
+import binascii
 import getpass
+import hashlib
+import hmac
 import json
+import secrets
 import socket
 import struct
 import threading
-from typing import Any, Dict, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
-
-
-from securecomm.crypto import rsa
-
-# Import teammates' modules (with fallback so client.py runs standalone too)
-
-from securecomm.crypto import block_cipher, hashing
-
-
-
+from securecomm.crypto import block_cipher, hashing, rsa
 from securecomm.security import key_management
 
+MAX_PACKET_BYTES = 1024 * 1024
+PROTOCOL_VERSION = 1
+HANDSHAKE_CONTEXT = b"SecureComm server handshake v1|"
+
+
+def normalize_fingerprint(value: str) -> str:
+    """Accept a SHA256: prefix and colon-separated hex fingerprint."""
+    value = value.strip()
+    if value.lower().startswith("sha256:"):
+        value = value[7:]
+    return value.replace(":", "").replace(" ", "").lower()
+
+
+def fingerprint(public_key: bytes) -> str:
+    return hashlib.sha256(public_key).hexdigest()
 
 
 class SecureClient:
-    """Multi-client-capable TCP client matching SecureServer's exact protocol."""
-
-    def __init__(self, host: str = "127.0.0.1", port: int = 8443):
+    def __init__(self, host: str, port: int, trusted_fingerprint: str = ""):
         self.host = host
         self.port = port
-        self.sock: Optional[socket.socket] = None
+        # Optional pinning. If omitted, the server's self-signature is checked,
+        # but its identity is not authenticated against an out-of-band trust anchor.
+        self.trusted_fingerprint = normalize_fingerprint(trusted_fingerprint)
+        if self.trusted_fingerprint and (
+            len(self.trusted_fingerprint) != 64 or any(
+                c not in "0123456789abcdef" for c in self.trusted_fingerprint
+            )
+        ):
+            raise ValueError("Fingerprint must be a 64-character SHA-256 value.")
 
+        self.sock: Optional[socket.socket] = None
         self.server_public_pem: Optional[bytes] = None
         self.session_key: Optional[bytes] = None
         self.username: Optional[str] = None
-
-        # Optional per-client RSA keypair for REGISTER_KEY / GET_KEY (kept in memory
-        # so launching multiple clients from the same folder never overwrites files)
         self.client_private_key: Optional[bytes] = None
         self.client_public_pem: Optional[bytes] = None
-
+        self.peer_keys: Dict[str, bytes] = {}
+        self.peer_keys_lock = threading.Lock()
+        self.pending_e2ee: Dict[str, List[str]] = {}
         self.send_lock = threading.Lock()
         self.print_lock = threading.Lock()
         self.recv_thread: Optional[threading.Thread] = None
         self.running = False
         self._quit_requested = False
 
-    # =================================================================
-    # 1. Length-Prefixed Framing Helpers (4-byte big-endian + UTF-8 JSON)
-    # =================================================================
+    # ---------------------------------------------------------------
+    # TCP framing
+    # ---------------------------------------------------------------
     def send_packet(self, payload: Dict[str, Any]) -> None:
-        if not self.sock:
+        if self.sock is None:
             raise ConnectionError("Not connected to server.")
-        raw = json.dumps(payload).encode("utf-8")
-        header = struct.pack(">I", len(raw))
+        raw = json.dumps(payload, separators=(",", ":")).encode("utf-8")
+        if not raw or len(raw) > MAX_PACKET_BYTES:
+            raise ValueError("Outgoing packet has an invalid size.")
         with self.send_lock:
-            self.sock.sendall(header + raw)
+            self.sock.sendall(struct.pack(">I", len(raw)) + raw)
+
+    def _recv_exact(self, size: int) -> Optional[bytes]:
+        if self.sock is None:
+            return None
+        data = bytearray()
+        while len(data) < size:
+            chunk = self.sock.recv(size - len(data))
+            if not chunk:
+                return None
+            data.extend(chunk)
+        return bytes(data)
 
     def recv_packet(self) -> Optional[Dict[str, Any]]:
         header = self._recv_exact(4)
-        if not header:
+        if header is None:
             return None
         (length,) = struct.unpack(">I", header)
+        if length == 0 or length > MAX_PACKET_BYTES:
+            raise ValueError(f"Invalid packet length: {length}")
         body = self._recv_exact(length)
-        if not body:
+        if body is None:
             return None
-        return json.loads(body.decode("utf-8"))
+        packet = json.loads(body.decode("utf-8"))
+        if not isinstance(packet, dict):
+            raise ValueError("Packet must contain a JSON object.")
+        return packet
 
-    def _recv_exact(self, num_bytes: int) -> Optional[bytes]:
-        if not self.sock:
-            return None
-        buf = bytearray()
-        while len(buf) < num_bytes:
-            chunk = self.sock.recv(num_bytes - len(buf))
-            if not chunk:
-                return None
-            buf.extend(chunk)
-        return bytes(buf)
-
-    # =================================================================
-    # 2. Cryptographic Helpers (AES-256-EAX + SHA-256 AAD + Dual Check)
-    # =================================================================
-    def encrypt_packet(self, data: Dict[str, Any]) -> Dict[str, Any]:
-        if not self.session_key:
-            raise ValueError("Session key not established.")
-
-        plaintext = json.dumps(data).encode("utf-8")
-
-        # 1. Compute SHA-256 digest (Member 1: hashing.compute_hash)
-       
+    # ---------------------------------------------------------------
+    # AES transport encryption
+    # ---------------------------------------------------------------
+    def encrypt_packet(self, data: Dict[str, Any]) -> Dict[str, str]:
+        if self.session_key is None:
+            raise ValueError("AES session key has not been established.")
+        plaintext = json.dumps(data, separators=(",", ":")).encode("utf-8")
         digest = hashing.compute_hash(plaintext)
-       
-
-        # 2. Encrypt with AES-EAX & bind digest as AAD (Member 1: block_cipher.encrypt)
-        #    Returns (ciphertext, nonce, tag)
-       
         ciphertext, nonce, tag = block_cipher.encrypt(
             plaintext, self.session_key, digest=digest
         )
-            
-       
-
         return {
             "type": "SECURE_DATA",
-            "nonce": base64.b64encode(nonce).decode("utf-8"),
-            "ciphertext": base64.b64encode(ciphertext).decode("utf-8"),
-            "tag": base64.b64encode(tag).decode("utf-8"),
+            "nonce": base64.b64encode(nonce).decode("ascii"),
+            "ciphertext": base64.b64encode(ciphertext).decode("ascii"),
+            "tag": base64.b64encode(tag).decode("ascii"),
             "sha256": digest,
         }
 
-    def decrypt_and_verify(self, packet: Dict[str, Any]) -> Dict[str, Any]:
-        if not self.session_key:
-            raise ValueError("Session key not established.")
-
-        nonce = base64.b64decode(packet["nonce"])
-        ciphertext = base64.b64decode(packet["ciphertext"])
-        tag = base64.b64decode(packet["tag"])
+    def decrypt_packet(self, packet: Dict[str, Any]) -> Dict[str, Any]:
+        if self.session_key is None:
+            raise ValueError("AES session key has not been established.")
+        nonce = base64.b64decode(packet["nonce"], validate=True)
+        ciphertext = base64.b64decode(packet["ciphertext"], validate=True)
+        tag = base64.b64decode(packet["tag"], validate=True)
         expected_hash = packet["sha256"]
-
-        # 1. Authenticated decryption (Member 1: block_cipher.decrypt)
-       
+        if not isinstance(expected_hash, str) or len(expected_hash) != 64:
+            raise ValueError("Invalid SHA-256 digest field.")
         plaintext = block_cipher.decrypt(
             ciphertext, self.session_key, nonce, tag, digest=expected_hash
         )
-          
-       
-
-        # 2. SHA-256 integrity verification (Member 1: hashing.compute_hash)
-       
         actual_hash = hashing.compute_hash(plaintext)
-           
-
-        if actual_hash != expected_hash:
-            raise ValueError("Integrity check failed: SHA-256 mismatch!")
-
-        return json.loads(plaintext.decode("utf-8"))
+        if not hmac.compare_digest(actual_hash, expected_hash):
+            raise ValueError("SHA-256 integrity check failed.")
+        data = json.loads(plaintext.decode("utf-8"))
+        if not isinstance(data, dict):
+            raise ValueError("Decrypted payload must be a JSON object.")
+        return data
 
     def send_encrypted(self, data: Dict[str, Any]) -> None:
         self.send_packet(self.encrypt_packet(data))
 
     def recv_encrypted(self) -> Optional[Dict[str, Any]]:
-        while True:
+        while self.running:
             packet = self.recv_packet()
             if packet is None:
                 return None
             if packet.get("type") != "SECURE_DATA":
-                continue
-            return self.decrypt_and_verify(packet)
+                raise ValueError("Unexpected unencrypted packet after handshake.")
+            return self.decrypt_packet(packet)
+        return None
 
-    # =================================================================
-    # 3. Stage 1: TCP Connection & RSA-OAEP(SHA-256) Key Exchange
-    # =================================================================
+    # ---------------------------------------------------------------
+    # Server-authenticated RSA -> AES handshake
+    # ---------------------------------------------------------------
     def connect_and_handshake(self) -> None:
-        self.sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        self.sock.connect((self.host, self.port))
+        self.sock = socket.create_connection((self.host, self.port), timeout=15)
+        self.sock.settimeout(None)
 
-        # Receive server's RSA public key
-        pkt = self.recv_packet()
-        if not pkt or pkt.get("type") != "PUBLIC_KEY":
-            raise ConnectionError("Server did not send a valid PUBLIC_KEY packet.")
-        self.server_public_pem = pkt["public_key"].encode("utf-8")
+        hello = self.recv_packet()
+        if not hello or hello.get("type") != "SERVER_HELLO":
+            raise ConnectionError("Server did not send a valid SERVER_HELLO.")
+        if hello.get("version") != PROTOCOL_VERSION:
+            raise ConnectionError("Unsupported server protocol version.")
 
-        # Generate AES-256 session key and wrap with RSA-OAEP (SHA-256)
-        
-        self.session_key, encrypted_key = rsa.create_session_key(
-                    self.server_public_pem
-                )
-            
-        self.send_packet(
-            {
-                "type": "SESSION_KEY",
-                "encrypted_key": base64.b64encode(encrypted_key).decode("utf-8"),
-            }
-        )
+        public_pem = hello["public_key"].encode("ascii")
+        received_fingerprint = fingerprint(public_pem)
+        if self.trusted_fingerprint and not hmac.compare_digest(
+            received_fingerprint, self.trusted_fingerprint
+        ):
+            raise ConnectionError(
+                "SERVER IDENTITY VERIFICATION FAILED.\n"
+                f"Expected: {self.trusted_fingerprint}\n"
+                f"Received: {received_fingerprint}"
+            )
+
+        challenge = base64.b64decode(hello["challenge"], validate=True)
+        signature = base64.b64decode(hello["signature"], validate=True)
+        signed_data = HANDSHAKE_CONTEXT + challenge + public_pem
+        if not rsa.verify(public_pem, signed_data, signature):
+            raise ConnectionError("Server RSA-PSS signature verification failed.")
+
+        # The server's signature proves possession of its private key. Without
+        # a configured pin, this does not authenticate which server is on the other end.
+        self.server_public_pem = public_pem
+        self.session_key, encrypted_key = rsa.create_session_key(public_pem)
+        if len(self.session_key) != 32:
+            raise ValueError("Generated AES session key is not 256 bits.")
+        self.send_packet({
+            "type": "SESSION_KEY",
+            "encrypted_key": base64.b64encode(encrypted_key).decode("ascii"),
+        })
+
         self.running = True
-        print(f"[+] Connected securely to {self.host}:{self.port} (AES-256-EAX + RSA-OAEP-SHA256)")
-
-    # =================================================================
-    # 4. Stage 2: Authentication (Synchronous before Receiver Thread Starts)
-    # =================================================================
-    def register(self, username: str, password: str) -> Dict[str, Any]:
-        self.send_encrypted(
-            {"action": "REGISTER", "username": username, "password": password}
+        self.send_encrypted({
+            "action": "CLIENT_FINISHED",
+            "challenge": base64.b64encode(challenge).decode("ascii"),
+        })
+        finished = self.recv_encrypted()
+        if not finished or finished.get("action") != "SERVER_FINISHED":
+            raise ConnectionError("Server did not complete AES key confirmation.")
+        server_challenge = base64.b64decode(
+            finished.get("challenge", ""), validate=True
         )
-        resp = self.recv_encrypted()
-        if resp is None:
-            raise ConnectionError("Connection closed during registration.")
-        return resp
+        if not hmac.compare_digest(server_challenge, challenge):
+            raise ConnectionError("Server handshake confirmation did not match.")
 
-    def login(self, username: str, password: str) -> Dict[str, Any]:
-        self.send_encrypted(
-            {"action": "LOGIN", "username": username, "password": password}
-        )
-        resp = self.recv_encrypted()
-        if resp is None:
-            raise ConnectionError("Connection closed during login.")
-        if resp.get("status") == "OK":
+        if self.trusted_fingerprint:
+            print("[+] Pinned server identity verified.")
+        else:
+            print("[!] Server key accepted without identity pinning.")
+        print(f"[+] AES-256-EAX session established with {self.host}:{self.port}")
+
+    def join(self, username: str) -> Dict[str, Any]:
+        self.send_encrypted({"action": "JOIN", "username": username})
+        response = self.recv_encrypted()
+        if response is None:
+            raise ConnectionError("Server closed connection while joining.")
+        if response.get("status") == "OK" and response.get("action") == "JOINED":
             self.username = username.strip()
-        return resp
+        return response
 
-    def authenticate_cli(self) -> bool:
-        while self.running:
-            print("\n=== Authentication ===")
-            print("1. Register")
-            print("2. Login")
-            print("3. Quit")
-            choice = input("Select option (1-3): ").strip()
+    # ---------------------------------------------------------------
+    # E2EE direct-message helpers
+    # ---------------------------------------------------------------
+    def _ensure_client_keypair(self) -> None:
+        if self.client_private_key is None or self.client_public_pem is None:
+            self.client_private_key, self.client_public_pem = rsa.generate_keypair()
 
-            if choice == "3":
-                return False
-            if choice not in ("1", "2"):
-                print("[!] Please enter 1, 2, or 3.")
-                continue
+    def _build_e2ee_envelope(self, peer_public_key: bytes, message: str) -> Dict[str, str]:
+        self._ensure_client_keypair()
+        peer_aes_key = block_cipher.generate_key(32)
+        wrapped_key = rsa.wrap_key(peer_public_key, peer_aes_key)
+        inner = json.dumps({"from": self.username, "message": message}).encode("utf-8")
+        digest = hashing.compute_hash(inner)
+        ciphertext, nonce, tag = block_cipher.encrypt(inner, peer_aes_key, digest=digest)
+        return {
+            "wrapped_key": base64.b64encode(wrapped_key).decode("ascii"),
+            "nonce": base64.b64encode(nonce).decode("ascii"),
+            "ciphertext": base64.b64encode(ciphertext).decode("ascii"),
+            "tag": base64.b64encode(tag).decode("ascii"),
+            "sha256": digest,
+        }
 
-            username = input("Username: ").strip()
-            password = getpass.getpass("Password (hidden): ")
+    def _decrypt_e2ee_envelope(self, envelope: Dict[str, Any]) -> Tuple[str, str]:
+        if self.client_private_key is None:
+            raise ValueError("No local RSA private key. Register your key using /regkey first.")
+        wrapped_key = base64.b64decode(envelope["wrapped_key"], validate=True)
+        nonce = base64.b64decode(envelope["nonce"], validate=True)
+        ciphertext = base64.b64decode(envelope["ciphertext"], validate=True)
+        tag = base64.b64decode(envelope["tag"], validate=True)
+        expected_hash = envelope["sha256"]
+        peer_aes_key = rsa.unwrap_key(self.client_private_key, wrapped_key)
+        plaintext = block_cipher.decrypt(
+            ciphertext, peer_aes_key, nonce, tag, digest=expected_hash
+        )
+        if not hmac.compare_digest(hashing.compute_hash(plaintext), expected_hash):
+            raise ValueError("E2EE SHA-256 integrity check failed.")
+        data = json.loads(plaintext.decode("utf-8"))
+        return str(data.get("from", "")), str(data.get("message", ""))
 
-            if choice == "1":
-                resp = self.register(username, password)
-                tag = "[OK]" if resp.get("status") == "OK" else "[ERROR]"
-                print(f"{tag} {resp.get('message', '')}")
-                if resp.get("status") == "OK":
-                    print("[*] Now select option 2 to log in.")
-            else:
-                resp = self.login(username, password)
-                if resp.get("status") == "OK":
-                    print(f"[OK] {resp.get('message', '')}")
-                    return True
-                print(f"[ERROR] {resp.get('message', '')}")
-        return False
+    def register_own_key(self) -> None:
+        self._ensure_client_keypair()
+        assert self.client_public_pem is not None
+        self.send_encrypted({
+            "action": "REGISTER_KEY",
+            "public_key": self.client_public_pem.decode("ascii"),
+        })
 
-    # =================================================================
-    # 5. Stage 3: Service Actions & Asynchronous Receiver Thread
-    # =================================================================
-    def start_receiver(self) -> None:
-        self.recv_thread = threading.Thread(target=self._receive_loop, daemon=True)
-        self.recv_thread.start()
+    def request_user_key(self, username: str) -> None:
+        self.send_encrypted({"action": "GET_KEY", "username": username})
 
-    def _safe_print(self, text: str) -> None:
-        with self.print_lock:
-            prompt = f"[{self.username}] > " if self.username else "> "
-            print(f"\r{text}\n{prompt}", end="", flush=True)
-
-    def _verify_user_key(self, msg: Dict[str, Any]) -> bool:
-        """Verify server's RSA-PSS signature on a returned user public key."""
-        target = msg.get("username", "")
-        pub_bytes = msg.get("public_key", "").encode("utf-8")
-        sig_bytes = base64.b64decode(msg.get("signature", ""))
-        if not self.server_public_pem:
+    def _verify_and_cache_key(self, msg: Dict[str, Any]) -> bool:
+        username = str(msg.get("username", ""))
+        public_key = str(msg.get("public_key", "")).encode("ascii")
+        try:
+            signature = base64.b64decode(msg.get("signature", ""), validate=True)
+        except (binascii.Error, TypeError):
+            return False
+        if self.server_public_pem is None:
+            return False
+        if not key_management.verify_key(
+            username, public_key, signature, self.server_public_pem
+        ):
             return False
 
-        
-        return key_management.verify_key(
-                    target, pub_bytes, sig_bytes, self.server_public_pem
-                )
-            
-        
-               
-
-    def _receive_loop(self) -> None:
-        while self.running:
-            try:
-                msg = self.recv_encrypted()
-            except ValueError as exc:
-                self._safe_print(f"[SECURITY ALERT] Packet rejected: {exc}")
-                self.running = False
-                break
-            except (OSError, json.JSONDecodeError) as exc:
-                if self.running and not self._quit_requested:
-                    self._safe_print(f"[!] Connection error: {exc}")
-                self.running = False
-                break
-
-            if msg is None:
-                if not self._quit_requested:
-                    self._safe_print("[!] Server closed the connection.")
-                self.running = False
-                break
-
-            action = msg.get("action")
-            status = msg.get("status")
-
-            if action == "DIRECT_MESSAGE":
-                self._safe_print(f"[DM from {msg.get('from')}] {msg.get('message', '')}")
-            elif action == "MESSAGE":
+        with self.peer_keys_lock:
+            existing = self.peer_keys.get(username)
+            if existing is not None and existing != public_key:
                 self._safe_print(
-                    f"[BROADCAST from {msg.get('from')}] {msg.get('message', '')}"
+                    f"[SECURITY WARNING] Public key for '{username}' changed; refusing replacement."
                 )
-            elif action == "USER_LIST":
-                users = ", ".join(msg.get("users", [])) or "(none)"
-                self._safe_print(f"[ONLINE USERS] {users}")
-            elif action == "ECHO_REPLY":
-                self._safe_print(f"[ECHO] {msg.get('data', '')}")
-            elif action == "KEY_RESPONSE":
-                verified = self._verify_user_key(msg)
-                state = "VERIFIED" if verified else "INVALID SIGNATURE"
-                self._safe_print(
-                    f"[KEY {state}] Public key received for '{msg.get('username')}'"
-                )
-            elif status == "ERROR":
-                self._safe_print(f"[ERROR] {msg.get('message', 'Unknown error')}")
-            else:
-                self._safe_print(f"[SERVER] {msg.get('message', msg)}")
+                return False
+            self.peer_keys[username] = public_key
+            queued = self.pending_e2ee.pop(username, [])
 
-    # --- Outgoing Service Commands ---
+        for message in queued:
+            self._deliver_e2ee_now(username, message)
+        return True
+
+    def _deliver_e2ee_now(self, recipient: str, message: str) -> None:
+        with self.peer_keys_lock:
+            peer_public_key = self.peer_keys.get(recipient)
+        if peer_public_key is None:
+            return
+        envelope = self._build_e2ee_envelope(peer_public_key, message)
+        self.send_encrypted({"action": "E2EE_MSG", "to": recipient, "envelope": envelope})
+
     def send_direct_message(self, recipient: str, message: str) -> None:
-        self.send_encrypted(
-            {"action": "SEND_MSG", "to": recipient, "message": message}
-        )
+        with self.peer_keys_lock:
+            has_key = recipient in self.peer_keys
+            if not has_key:
+                self.pending_e2ee.setdefault(recipient, []).append(message)
+        if not has_key:
+            self._safe_print(f"[*] No verified key for '{recipient}'. Requesting it from the server...")
+            self.request_user_key(recipient)
+            return
+        self._deliver_e2ee_now(recipient, message)
 
+    # ---------------------------------------------------------------
+    # Commands and receiver
+    # ---------------------------------------------------------------
     def broadcast(self, message: str) -> None:
         self.send_encrypted({"action": "BROADCAST", "message": message})
 
@@ -316,130 +329,160 @@ class SecureClient:
     def echo(self, message: str) -> None:
         self.send_encrypted({"action": "ECHO", "message": message})
 
-    def register_own_key(self) -> None:
-        if not self.client_public_pem:
-           
-               
-            self.client_private_key, self.client_public_pem = (
-                rsa.generate_keypair()
-            )
-                
-           
-
-        self.send_encrypted(
-            {
-                "action": "REGISTER_KEY",
-                "public_key": self.client_public_pem.decode("utf-8"),
-            }
-        )
-
-    def request_user_key(self, target_username: str) -> None:
-        self.send_encrypted({"action": "GET_KEY", "username": target_username})
-
     def quit(self) -> None:
         self._quit_requested = True
         try:
             self.send_encrypted({"action": "QUIT"})
-        except OSError:
+        except (OSError, ValueError):
             pass
+        self.running = False
 
-    # --- Interactive CLI Loop ---
+    def _safe_print(self, message: str) -> None:
+        with self.print_lock:
+            prompt = f"[{self.username}] > " if self.username else "> "
+            print(f"\r{message}\n{prompt}", end="", flush=True)
+
+    def _receive_loop(self) -> None:
+        while self.running:
+            try:
+                msg = self.recv_encrypted()
+            except (OSError, ValueError, KeyError, TypeError, binascii.Error,
+                    json.JSONDecodeError) as exc:
+                if self.running and not self._quit_requested:
+                    self._safe_print(f"[SECURITY/CONNECTION ERROR] {exc}")
+                self.running = False
+                break
+            if msg is None:
+                if not self._quit_requested:
+                    self._safe_print("[!] Server closed the connection.")
+                self.running = False
+                break
+
+            action = msg.get("action")
+            if action == "E2EE_DIRECT_MESSAGE":
+                sender_hint = str(msg.get("from", "unknown"))
+                try:
+                    inner_from, plaintext = self._decrypt_e2ee_envelope(msg.get("envelope", {}))
+                    self._safe_print(f"[E2EE DM from {inner_from or sender_hint}] {plaintext}")
+                except Exception as exc:
+                    self._safe_print(f"[SECURITY ALERT] Could not decrypt E2EE message from {sender_hint}: {exc}")
+            elif action == "DIRECT_MESSAGE":
+                self._safe_print(f"[DM from {msg.get('from')}] {msg.get('message', '')}")
+            elif action == "MESSAGE":
+                self._safe_print(f"[BROADCAST from {msg.get('from')}] {msg.get('message', '')}")
+            elif action == "USER_LIST":
+                users = ", ".join(msg.get("users", [])) or "(none)"
+                self._safe_print(f"[ONLINE USERS] {users}")
+            elif action == "ECHO_REPLY":
+                self._safe_print(f"[ECHO] {msg.get('data', '')}")
+            elif action == "KEY_RESPONSE":
+                valid = self._verify_and_cache_key(msg)
+                state = "VERIFIED & CACHED" if valid else "INVALID SIGNATURE / KEY"
+                self._safe_print(f"[KEY {state}] Public key for '{msg.get('username')}'")
+            elif msg.get("status") == "ERROR":
+                self._safe_print(f"[ERROR] {msg.get('message', 'Unknown error')}")
+            elif msg.get("message"):
+                self._safe_print(f"[SERVER] {msg['message']}")
+
     @staticmethod
     def print_help() -> None:
         print(
             "\nCommands:\n"
-            "  /msg <user> <message>   Send an encrypted direct message\n"
-            "  /all <message>          Broadcast a message to all online users\n"
-            "  /users                  List currently online users\n"
-            "  /echo <message>         Test encrypted echo with the server\n"
-            "  /regkey                 Generate & register your RSA public key\n"
-            "  /getkey <user>          Fetch & verify another user's public key\n"
-            "  /help                   Show this command list\n"
-            "  /quit                   Disconnect cleanly\n"
+            "  /msg <user> <message>   Send an E2EE direct message\n"
+            "  /all <message>          Broadcast to online users\n"
+            "  /users                  List online users\n"
+            "  /echo <message>         Test encrypted echo\n"
+            "  /regkey                 Generate and register your RSA public key\n"
+            "  /getkey <user>          Request and verify another user's public key\n"
+            "  /help                   Show commands\n"
+            "  /quit                   Disconnect\n"
         )
 
     def chat_loop(self) -> None:
-        self.start_receiver()
+        self.recv_thread = threading.Thread(target=self._receive_loop, daemon=True)
+        self.recv_thread.start()
         self.print_help()
-
         while self.running:
             try:
                 raw = input(f"[{self.username}] > ")
             except (EOFError, KeyboardInterrupt):
                 self.quit()
                 break
-
             if not self.running:
                 break
-
             line = raw.strip()
             if not line:
                 continue
-
             if line.startswith("/msg "):
                 parts = line.split(maxsplit=2)
-                if len(parts) < 3:
+                if len(parts) != 3:
                     print("[!] Usage: /msg <user> <message>")
-                    continue
-                self.send_direct_message(parts[1], parts[2])
-
+                else:
+                    self.send_direct_message(parts[1], parts[2])
             elif line.startswith("/all "):
                 self.broadcast(line[5:])
-
             elif line.startswith("/broadcast "):
                 self.broadcast(line[11:])
-
             elif line == "/users":
                 self.list_users()
-
             elif line.startswith("/echo "):
                 self.echo(line[6:])
-
             elif line == "/regkey":
                 self.register_own_key()
-
             elif line.startswith("/getkey "):
                 target = line[8:].strip()
-                if not target:
+                if target:
+                    self.request_user_key(target)
+                else:
                     print("[!] Usage: /getkey <user>")
-                    continue
-                self.request_user_key(target)
-
             elif line == "/help":
                 self.print_help()
-
             elif line == "/quit":
                 self.quit()
                 break
-
             else:
-                print("[!] Unknown command. Type /help to see available commands.")
+                print("[!] Unknown command. Type /help.")
 
     def close(self) -> None:
-        if self.recv_thread and self.recv_thread.is_alive():
-            self.recv_thread.join(timeout=1.0)
         self.running = False
         if self.sock:
+            try:
+                self.sock.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
             try:
                 self.sock.close()
             except OSError:
                 pass
             self.sock = None
+        if self.recv_thread and self.recv_thread.is_alive():
+            self.recv_thread.join(timeout=1.0)
         print("[*] Disconnected.")
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="SecureComm Multi-Client CLI")
+    parser = argparse.ArgumentParser(description="SecureComm client")
     parser.add_argument("--host", default="127.0.0.1", help="Server IP/host")
     parser.add_argument("--port", type=int, default=8443, help="Server TCP port")
+    parser.add_argument(
+        "--fingerprint", required=True,
+        help="Trusted server SHA-256 fingerprint printed by the server (verify out-of-band)",
+    )
     args = parser.parse_args()
 
-    client = SecureClient(host=args.host, port=args.port)
+    client = SecureClient(args.host, args.port, args.fingerprint)
     try:
         client.connect_and_handshake()
-        if client.authenticate_cli():
+        while client.running and client.username is None:
+            username = input("Choose a temporary username (3-20 letters, numbers, underscores): ").strip()
+            response = client.join(username)
+            if response.get("status") == "OK":
+                print(f"[+] {response.get('message', 'Joined.')}")
+                break
+            print(f"[!] {response.get('message', 'Could not join.')}")
+        if client.username:
             client.chat_loop()
-    except (ConnectionError, OSError, ValueError) as exc:
+    except (ConnectionError, OSError, ValueError, KeyError, binascii.Error) as exc:
         print(f"[!] Client error: {exc}")
     except KeyboardInterrupt:
         print("\n[*] Exiting...")
